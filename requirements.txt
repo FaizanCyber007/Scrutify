@@ -1,0 +1,16 @@
+streamlit
+langchain
+langchain-google-genai
+python-dotenv
+black
+flake8
+pytest
+chromadb
+langchain-chroma
+pypdf
+langchain-huggingface
+sentence-transformers
+langchain-experimental
+langgraph
+duckduckgo-search
+ddgs
