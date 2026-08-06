@@ -1,0 +1,17 @@
+[theme]
+base = "dark"
+primaryColor = "#7dd3fc"
+backgroundColor = "#0e1117"
+secondaryBackgroundColor = "#131722"
+textColor = "#e6e6e6"
+
+[client]
+toolbarMode = "minimal"
+
+[server]
+# Use polling watcher to avoid scanning transformers module tree on startup.
+# The watchdog-based watcher (default) introspects every submodule's __path__,
+# which triggers lazy imports of heavy vision modules that require torchvision
+# — causing ModuleNotFoundError spam in the terminal. Polling only checks file
+# timestamps and never triggers those imports.
+fileWatcherType = "poll"

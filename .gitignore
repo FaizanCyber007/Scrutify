@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+.streamlit/secrets.toml
+.chroma_db/
+.gstack/
+.pytest_cache/
+chat_log.json
