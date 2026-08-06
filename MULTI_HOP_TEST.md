@@ -1,8 +1,11 @@
 # Multi-Hop Reasoning Test
 
-This walks through a single prompt that should make the Supervisor hand the
+This walks through a single prompt designed to make the Supervisor hand the
 question between both workers, chaining all three tools across that
-hand-off:
+hand-off. That's the expected outcome, not a guaranteed one — the
+Supervisor and each worker decide their own next step at runtime, so no
+component forces every tool to run (see "If a tool doesn't get called"
+below):
 
 1. `read_internal_documents` (Researcher) — pull a number out of an uploaded
    file
@@ -11,13 +14,13 @@ hand-off:
    calculation
 
 Watch the sidebar's **Agent trace (routing + tool actions, live)** panel
-while it runs — you should see a `[ROUTING ...] Supervisor delegated to
-Researcher` line, then `[ACTION ...] Researcher executing <tool>` /
-`... finished <tool>` pairs for the two Researcher tools, then another
-`[ROUTING ...] Supervisor delegated to Data_Analyst` once it hands off, then
-an `[ACTION ...] Data_Analyst executing python_executor` pair, then a final
-`[ROUTING ...] Supervisor decided: FINISH`. The same lines print to the
-terminal you ran `python run.py` from.
+while it runs — on the expected path you'd see a `[ROUTING ...] Supervisor
+delegated to Researcher` line, then `[ACTION ...] Researcher executing
+<tool>` / `... finished <tool>` pairs for the two Researcher tools, then
+another `[ROUTING ...] Supervisor delegated to Data_Analyst` once it hands
+off, then an `[ACTION ...] Data_Analyst executing python_executor` pair,
+then a final `[ROUTING ...] Supervisor decided: FINISH`. The same lines
+print to the terminal you ran `python run.py` from.
 
 ## Prerequisites
 

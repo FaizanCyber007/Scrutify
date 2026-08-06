@@ -200,6 +200,9 @@ class ToolTracingCallbackHandler(BaseCallbackHandler):
         if TRACE_LOG_KEY not in st.session_state:
             st.session_state[TRACE_LOG_KEY] = []
         st.session_state[TRACE_LOG_KEY].append(line)
+        st.session_state[TRACE_LOG_KEY] = st.session_state[TRACE_LOG_KEY][
+            -_TRACE_DISPLAY_LIMIT:
+        ]
         _redraw_trace_placeholder()
         _safe_print(line)
 
