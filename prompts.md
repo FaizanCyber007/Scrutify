@@ -1090,3 +1090,143 @@ these libraries used to look like. Several of them (the node rename
 especially) would have failed *silently* — no exception, no test failure,
 just a feature that quietly stopped working — if guessed wrong instead of
 checked.
+
+---
+
+## Prompt 11 — Ruthless audit: dead code, performance, UX, resiliency, and a real bug found by running the fix
+
+Five-phase audit, each phase committed separately per explicit instruction
+(git history: `refactor:` → `perf:` → `feat:` → `fix:` → `chore:`). Audited
+every claim against actual code/behavior before acting — several requested
+items turned out to already be done (or already correct), and one
+requested change (a sweeping async rewrite) was declined with reasoning
+rather than implemented blind.
+
+### Environment drift, caught only because this phase actually ran the code
+
+Before touching anything: `chromadb`, `langchain-chroma`,
+`langchain-huggingface`, `langchain-experimental`, and `duckduckgo-search`
+were all missing from the active interpreter despite being in
+`requirements.txt` — none of Prompt 10's test runs had actually exercised
+`read_internal_documents`'s real Chroma path (only the tool *reference*,
+never invoked), so this went undetected. Reinstalled the three genuinely
+needed ones (`chromadb`, `langchain-chroma`, `langchain-huggingface`) —
+which, as a side effect, also fixed `tests/test_document_processor.py`'s
+previously-excluded torch/Windows-AppControl failures from Prompt 9; the
+full suite runs with **zero exclusions** for the first time this project.
+`langchain-experimental` and `duckduckgo-search` were confirmed genuinely
+unused (grepped: zero real imports, only a comment explaining why
+`langchain_experimental.PythonREPL` was deliberately *not* used) and
+dropped from `requirements.txt` instead of reinstalled.
+
+### Phase 1 — Dead code
+
+- **`get_memory()` / `MEMORY_KEY`** (`chat_memory.py`): a whole parallel
+  LangChain-message list, written on every turn via `add_user_message`/
+  `add_ai_message`, that nothing ever read — grepped to confirm zero
+  external references. Vestigial from Week 4; the swarm's real
+  conversation history has always been LangGraph's own `MemorySaver`
+  checkpointer. Removed the function, the constant, and the now-unused
+  `AIMessage`/`HumanMessage` imports.
+- `MULTI_HOP_TEST.md` still described the Week 4 single-agent flow and the
+  old `[PRE-ACTION]`/`[POST-ACTION]` trace format (replaced by
+  `[ROUTING]`/`[ACTION]` in Prompt 10). Updated to the Supervisor/Worker
+  hand-off flow and current trace format, plus the now-required
+  `GROQ_API_KEY`.
+- `flake8` itself reported zero unused imports/variables — the codebase
+  was already otherwise clean of that class of debt.
+
+### Phase 2 — Performance: one real gap fixed, one rewrite declined
+
+- **Declined the requested async rewrite** of tool execution, with
+  reasoning recorded in `graph.py`'s module docstring rather than silently
+  skipped: the graph is synchronous *by design* (`st.write_stream` needs a
+  plain sync generator; every tool either has inherently blocking work at
+  its core, like `python_executor`'s `multiprocessing.Process.join()`, or
+  already deliberately bridges async-to-sync on purpose, like
+  `mcp_bridge.py`'s `anyio.run(...)`); LangGraph's `ToolNode` already
+  parallelizes simultaneous tool calls within one turn via its own thread
+  pool regardless of `def`/`async def`. Converting the tools to native
+  async would relocate the blocking work, not remove it, at real risk to
+  the token-streaming behavior already verified working.
+- **Groq rate-limit retry** (tenacity via `.with_retry(...)`) and
+  **genuine token-by-token streaming** (`stream_mode="messages"`, verified
+  in Prompt 10's live test) were both already implemented — confirmed
+  rather than reimplemented.
+- **Prompt determinism**: live-tested `SUPERVISOR_SYSTEM_PROMPT` against a
+  wider scenario set (fresh questions, "thanks that's all", partial
+  multi-step progress, an already-answered question) on both
+  `llama-3.1-8b-instant` and `llama-3.3-70b-versatile`. Added guidance
+  fixed two real failure modes (premature `FINISH` before any worker had
+  replied; wrong research-before-compute ordering on a fresh multi-step
+  request). One harder case — recognizing "the most recent AI message
+  already answers this" — was NOT fully fixed on either model; documented
+  as a known, bounded limitation (`graph.py`'s recursion limit caps the
+  cost) rather than claiming a perfect fix that live-testing didn't
+  actually support.
+
+### Phase 3 — UX: a real bug found by actually running the enhancement
+
+Chat reset and the indexed-documents list were already implemented in
+Week 4/5 (verified, not rebuilt). The genuinely new piece — differentiating
+"Thinking" / "Using Web Search" / "Using Python REPL" visually — added
+tool-specific emoji plus a new `[THINKING]` line hooked on
+`on_chat_model_start` (confirmed via a mock run to fire exactly once per
+real model call, unlike `on_chain_start`'s multiple nested wrapper events,
+which would have produced duplicate lines).
+
+**Running that enhancement immediately surfaced a real bug**: `print(line)`
+raised `UnicodeEncodeError` on this Windows console's codepage (cp1252),
+which can't encode most emoji. Worse than a lost terminal line — because
+`_record` called `print()` *before* writing to `st.session_state`, the
+exception (caught by LangChain's callback manager, so the turn itself
+didn't crash) meant the sidebar trace silently lost every single line with
+an emoji in it too. Fixed by reordering `_record` to update session state
+first, and adding `_safe_print()` (falls back to codepage-safe character
+replacement) so the terminal degrades gracefully instead of failing
+outright. Added a portable regression test (`io.TextIOWrapper` over a
+`cp1252`-encoded buffer) so this doesn't require a Windows machine to
+catch in CI.
+
+### Phase 4 — Resiliency: verified, not reinvented
+
+- **MCP fallback**: simulated a failed MCP server startup (pointed
+  `MCPClient` at a nonexistent script) — confirmed `calculate_vendor_risk_
+  score_tool` already returns `"MCP tool call failed: ..."` as a normal
+  tool result instead of raising, so a Data Analyst worker sees the
+  failure and can tell the user, without crashing the app. No code change
+  needed; added a regression test for it.
+- **MCP subprocess cleanup on abrupt Streamlit termination**: already
+  verified in Prompt 10 (Windows Job Object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) — re-confirmed still true, no
+  regression.
+- **Python REPL zombie reaping**: directly checked
+  `multiprocessing.active_children()` after both the timeout-kill path and
+  normal completion — empty in both cases, confirming `.join()` after
+  `.terminate()` (and after normal completion) already reaps the worker
+  process correctly. Added regression tests for both paths.
+- **LangGraph state/tool-call-history integrity**: covered by Prompt 10's
+  `trim_conversation`/`TrimHistoryMiddleware` work and its existing tests;
+  no new gap found.
+
+### Phase 5 — Documentation & dependencies
+
+`requirements.txt` had four more real gaps beyond the dead entries already
+removed in Phase 1: `langchain-community`, `groq`, and `anyio` are all
+directly imported by this project's own code (not just used internally by
+another dependency) but were absent — working only because something else
+transitively pulled them in, which is exactly the kind of implicit
+dependency that broke this session's environment once already. `httpx` is
+imported directly in `tests/test_supervisor.py`. Added all four. Verified
+with `pip install -r requirements.txt` (all "already satisfied", no
+conflicts) rather than assuming the fix was correct.
+
+**Lesson:** the single most consequential finding this session — a
+Unicode crash that silently broke the very feature meant to make agent
+behavior *more* visible — came from actually invoking the new code once,
+not from reviewing it. Every phase where a requested change was verified
+by running it (the environment drift, the prompt determinism live-tests,
+the emoji encoding bug, the zombie-process check, the MCP-failure
+simulation) surfaced something real; every phase where the request was
+already satisfied was confirmed by grepping/testing, not assumed from the
+task description's framing.

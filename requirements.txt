@@ -1,5 +1,6 @@
 streamlit
 langchain
+langchain-community
 langchain-google-genai
 python-dotenv
 black
@@ -15,3 +16,6 @@ ddgs
 mcp
 pydantic
 langchain-groq
+groq
+anyio
+httpx
