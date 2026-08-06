@@ -1,17 +1,29 @@
 """Distributed tracing for the Supervisor/Worker swarm.
 
 One `ToolTracingCallbackHandler` is attached per turn (see
-`src/agent/graph.py`'s `stream_agent`) and produces two kinds of log line,
-streamed live to the terminal and the sidebar's "Agent trace" panel:
+`src/agent/graph.py`'s `stream_agent`) and produces three kinds of log
+line, each with its own emoji so the sidebar reads at a glance instead of
+as a wall of identical-looking text, streamed live to the terminal and the
+sidebar's "Agent trace" panel:
 
-  - `[ROUTING HH:MM:SS] Supervisor delegated to Data_Analyst` — whenever the
-    Supervisor's routing decision resolves (see `on_chain_end`).
-  - `[ACTION HH:MM:SS] Data_Analyst executing python_executor` /
+  - `[THINKING HH:MM:SS] 🧠 Researcher is thinking...` — whenever a real LLM
+    call starts, for the Supervisor or a worker (see `on_chat_model_start`).
+    Uses the dedicated per-model-call hook, not `on_chain_start` — verified
+    directly that `on_chat_model_start` fires exactly once per actual model
+    invocation, whereas `on_chain_start` fires several times for the same
+    logical call (LangGraph wraps one node execution in multiple nested
+    internal chains), which would have produced duplicate "thinking" lines.
+  - `[ROUTING HH:MM:SS] 🧭 Supervisor delegated to Data_Analyst` — whenever
+    the Supervisor's routing decision resolves (see `on_chain_end`).
+  - `[ACTION HH:MM:SS] 🐍 Data_Analyst executing python_executor` /
     `... finished python_executor` — whenever a tool call starts/finishes
     inside a worker subgraph, naming exactly which worker owns it (see
-    `on_tool_start`/`on_tool_end` and `_agent_from_metadata`). A call to an
-    MCP-backed tool (`src/tools/mcp_bridge.py`) is tagged "(via MCP)" so
-    it's visibly distinct from an ordinary in-process tool call.
+    `on_tool_start`/`on_tool_end` and `_agent_from_metadata`), with a
+    tool-specific emoji (`_TOOL_EMOJIS`) so "using web search" reads
+    differently from "using the Python REPL" at a glance. A call to an
+    MCP-backed tool (`src/tools/mcp_bridge.py`) is also tagged "(via MCP)"
+    for a plain-text signal in terminals/screen readers that don't render
+    emoji distinctions.
 
 WHY A PLACEHOLDER, NOT JUST `st.session_state`:
   Earlier versions of this handler only appended to
@@ -29,6 +41,7 @@ WHY A PLACEHOLDER, NOT JUST `st.session_state`:
   placeholder; `_record` redraws it on every new line.
 """
 
+import sys
 import threading
 from datetime import datetime
 from typing import Any
@@ -42,6 +55,16 @@ from src.tools.mcp_bridge import MCP_BRIDGE_TOOL_NAMES
 TRACE_LOG_KEY = "scrutify_tool_trace"
 _TRACE_PLACEHOLDER_KEY = "scrutify_trace_placeholder"
 _TRACE_DISPLAY_LIMIT = 30
+
+_THINKING_EMOJI = "🧠"
+_ROUTING_EMOJI = "🧭"
+_TOOL_EMOJIS = {
+    "web_search_tool": "🌐",
+    "read_internal_documents": "📄",
+    "python_executor": "🐍",
+    "calculate_vendor_risk_score_tool": "🛡️",
+}
+_DEFAULT_TOOL_EMOJI = "🔧"
 
 
 def render_trace_placeholder() -> None:
@@ -80,6 +103,23 @@ def _redraw_trace_placeholder() -> None:
         pass
 
 
+def _safe_print(line: str) -> None:
+    """Print a trace line without crashing on a codepage that can't encode it.
+
+    `print(line)` alone raises `UnicodeEncodeError` on a Windows console
+    using a legacy codepage (cp1252 and similar) for any of the emoji this
+    module adds to trace lines — reproduced directly, not assumed. Falls
+    back to replacing the unencodable characters rather than losing the
+    line (or, before `_record` was reordered around this, silently losing
+    the *sidebar* update the exception aborted before it ran).
+    """
+    try:
+        print(line)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding or "ascii"
+        print(line.encode(encoding, errors="replace").decode(encoding))
+
+
 def _agent_from_metadata(metadata: dict[str, Any] | None) -> str:
     """Resolve which agent (Supervisor/Researcher/Data_Analyst) a callback
     event belongs to, from LangGraph's own subgraph-namespace metadata.
@@ -104,8 +144,9 @@ def _agent_from_metadata(metadata: dict[str, Any] | None) -> str:
 
 
 class ToolTracingCallbackHandler(BaseCallbackHandler):
-    """Logs `[ROUTING ...]` / `[ACTION ...]` lines across the swarm — see
-    this module's docstring for the exact format and why it exists.
+    """Logs `[THINKING ...]` / `[ROUTING ...]` / `[ACTION ...]` lines across
+    the swarm — see this module's docstring for the exact format and why it
+    exists.
     """
 
     def __init__(self) -> None:
@@ -143,15 +184,46 @@ class ToolTracingCallbackHandler(BaseCallbackHandler):
         if get_script_run_ctx() is None and self.ctx is not None:
             add_script_run_ctx(threading.current_thread(), self.ctx)
 
-        # Terminal — visible in whatever console `streamlit run` was
-        # launched from.
-        print(line)
-        # Sidebar — visible live in the running app itself (see
-        # `render_trace_placeholder`), not just after the next `st.rerun()`.
+        # Sidebar first, terminal print second — deliberately in this
+        # order. Reproduced directly: on a Windows console whose default
+        # codepage can't encode emoji (cp1252 etc.), `print(line)` raises
+        # `UnicodeEncodeError`. LangChain's callback manager swallows that
+        # (logs "Error in ... callback" and moves on), but with the old
+        # print-first ordering the exception aborted `_record` before the
+        # session-state write ever ran — an emoji that couldn't print to
+        # the terminal silently broke the *sidebar* trace too, on every
+        # single line, on any such machine. Doing the session-state
+        # update first means the sidebar always gets the line regardless
+        # of what the terminal's codepage can render; `_safe_print` below
+        # then makes the terminal itself resilient too, instead of just
+        # reordering around the crash.
         if TRACE_LOG_KEY not in st.session_state:
             st.session_state[TRACE_LOG_KEY] = []
         st.session_state[TRACE_LOG_KEY].append(line)
         _redraw_trace_placeholder()
+        _safe_print(line)
+
+    def on_chat_model_start(
+        self,
+        serialized: dict[str, Any],
+        messages: list[list[Any]],
+        *,
+        run_id: UUID,
+        metadata: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Log "thinking" the moment a real LLM call starts.
+
+        Deliberately hooked here, not `on_chain_start`: `on_chat_model_start`
+        fires exactly once per actual model invocation, confirmed directly
+        against a mock swarm run — `on_chain_start` fires several times for
+        the same logical call (LangGraph wraps one node execution in nested
+        internal chains) and would have produced duplicate lines.
+        """
+        agent = _agent_from_metadata(metadata)
+        self._record(
+            f"[THINKING {self._timestamp()}] {_THINKING_EMOJI} {agent} is thinking..."
+        )
 
     def on_chain_end(self, outputs: Any, *, run_id: UUID, **kwargs: Any) -> None:
         """Detect the Supervisor's routing decision.
@@ -170,10 +242,14 @@ class ToolTracingCallbackHandler(BaseCallbackHandler):
             return
         next_worker = outputs["next_worker"]
         if next_worker == "FINISH":
-            self._record(f"[ROUTING {self._timestamp()}] Supervisor decided: FINISH")
+            self._record(
+                f"[ROUTING {self._timestamp()}] {_ROUTING_EMOJI} Supervisor "
+                "decided: FINISH"
+            )
         else:
             self._record(
-                f"[ROUTING {self._timestamp()}] Supervisor delegated to {next_worker}"
+                f"[ROUTING {self._timestamp()}] {_ROUTING_EMOJI} Supervisor delegated "
+                f"to {next_worker}"
             )
 
     def on_tool_start(
@@ -188,14 +264,18 @@ class ToolTracingCallbackHandler(BaseCallbackHandler):
         tool_name = serialized.get("name", "unknown_tool")
         agent = _agent_from_metadata(metadata)
         self._tool_calls_by_run[run_id] = (tool_name, agent)
+        emoji = _TOOL_EMOJIS.get(tool_name, _DEFAULT_TOOL_EMOJI)
         via_mcp = " (via MCP)" if tool_name in MCP_BRIDGE_TOOL_NAMES else ""
         self._record(
-            f"[ACTION {self._timestamp()}] {agent} executing {tool_name}{via_mcp}"
+            f"[ACTION {self._timestamp()}] {emoji} {agent} executing "
+            f"{tool_name}{via_mcp}"
         )
 
     def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
         tool_name, agent = self._tool_calls_by_run.pop(run_id, ("unknown_tool", "?"))
+        emoji = _TOOL_EMOJIS.get(tool_name, _DEFAULT_TOOL_EMOJI)
         via_mcp = " (via MCP)" if tool_name in MCP_BRIDGE_TOOL_NAMES else ""
         self._record(
-            f"[ACTION {self._timestamp()}] {agent} finished {tool_name}{via_mcp}"
+            f"[ACTION {self._timestamp()}] {emoji} {agent} finished "
+            f"{tool_name}{via_mcp}"
         )
