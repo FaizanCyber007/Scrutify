@@ -82,10 +82,25 @@ def trim_conversation(
     heuristic) rather than a real tokenizer, since counting exactly would
     require pinning a tokenizer per model and calling out to it on every
     turn — overkill for a soft safety margin, not a hard billing/quota limit.
+
+    `start_on="human"` matters here: without it, `strategy="last"` can cut
+    the window mid-tool-exchange, leaving a `ToolMessage` (or an `AIMessage`
+    tool call) as the first surviving message with nothing before it. Gemini
+    rejects a request shaped like that. Setting `start_on="human"` makes the
+    trimmer keep dropping older messages until the first one it keeps is a
+    `HumanMessage`, which always lands on a clean turn boundary.
+
+    `include_system=False` is set for clarity even though `graph.py` never
+    stores `SYSTEM_PROMPT` in `state["messages"]` (it prepends it fresh on
+    every call) — this list never actually contains a system message, so the
+    flag is a no-op today, but makes the trimmer's behavior explicit rather
+    than relying on that invariant holding silently.
     """
     return trim_messages(
         messages,
         max_tokens=max_tokens,
         token_counter="approximate",
         strategy="last",
+        start_on="human",
+        include_system=False,
     )

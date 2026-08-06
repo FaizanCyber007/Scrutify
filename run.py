@@ -73,23 +73,37 @@ print(
 )
 
 # ── Step 5: Launch Streamlit ───────────────────────────────────────────────────
-# `--server.fileWatcherType=none` disables Streamlit's LocalSourcesWatcher
-# entirely (confirmed in streamlit/runtime/app_session.py: the watcher object
-# is only constructed when fileWatcherType != "none"). "poll" was tried first
-# but does NOT help — update_watched_modules() still runs on every rerun
-# regardless of poll vs watchdog, and it's that scan (calling hasattr() on
-# every module in sys.modules) which trips `transformers`' lazy-import
-# machinery and prints hundreds of harmless-but-noisy "torchvision not
-# installed" tracebacks. Trade-off: editing source files no longer
-# auto-reloads the running app — press "R" in the browser (or restart
-# run.py) to pick up code changes.
-sys.argv = [
-    "streamlit",
-    "run",
-    "app.py",
-    "--server.fileWatcherType=none",
-]
+# Guarded by `if __name__ == "__main__":` because `src/tools/python_repl.py`
+# runs untrusted code in a `multiprocessing` worker process. On Windows,
+# `multiprocessing`'s spawn start method re-imports this file (as
+# `__mp_main__`, not `__main__`) in every child process to reconstruct
+# module state. Without this guard, that re-import would re-run
+# `stcli.main()` and try to boot a second Streamlit server inside the
+# worker process — confirmed via a direct reproduction: an unguarded
+# top-level `Process(...).start()` call in a script shaped like this one
+# crashed with "RuntimeError: An attempt has been made to start a new
+# process before the current process has finished its bootstrapping
+# phase." Steps 1-4 above stay unguarded since they're idempotent
+# (hash/DLL/SSL warmup, an env var default) and are cheap and harmless to
+# redo in a worker process.
+if __name__ == "__main__":
+    # `--server.fileWatcherType=none` disables Streamlit's LocalSourcesWatcher
+    # entirely (confirmed in streamlit/runtime/app_session.py: the watcher
+    # object is only constructed when fileWatcherType != "none"). "poll" was
+    # tried first but does NOT help — update_watched_modules() still runs on
+    # every rerun regardless of poll vs watchdog, and it's that scan (calling
+    # hasattr() on every module in sys.modules) which trips `transformers`'
+    # lazy-import machinery and prints hundreds of harmless-but-noisy
+    # "torchvision not installed" tracebacks. Trade-off: editing source files
+    # no longer auto-reloads the running app — press "R" in the browser (or
+    # restart run.py) to pick up code changes.
+    sys.argv = [
+        "streamlit",
+        "run",
+        "app.py",
+        "--server.fileWatcherType=none",
+    ]
 
-from streamlit.web import cli as stcli  # noqa: E402
+    from streamlit.web import cli as stcli
 
-sys.exit(stcli.main())
+    sys.exit(stcli.main())

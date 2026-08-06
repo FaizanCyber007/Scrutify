@@ -5,8 +5,9 @@ from datetime import datetime
 
 import streamlit as st
 
-from src.agent.graph import DEFAULT_MODEL
-from src.utils.callbacks import TRACE_LOG_KEY
+from src.agent.supervisor import DEFAULT_SUPERVISOR_MODEL
+from src.agent.workers import DEFAULT_WORKER_MODEL
+from src.utils.callbacks import render_trace_placeholder
 
 LOG_KEY = "scrutify_diagnostic_logs"
 INGESTED_FILES_KEY = "scrutify_ingested_files"
@@ -22,9 +23,9 @@ def log_event(message: str) -> None:
     st.session_state[LOG_KEY].append(f"[{timestamp}] {message}")
 
 
-def _render_status_row(gemini_key_present: bool) -> None:
-    status_label = "Connected" if gemini_key_present else "No API key"
-    status_class = "scrutify-badge-ok" if gemini_key_present else "scrutify-badge-warn"
+def _render_status_row(all_keys_present: bool) -> None:
+    status_label = "Connected" if all_keys_present else "No API key"
+    status_class = "scrutify-badge-ok" if all_keys_present else "scrutify-badge-warn"
     st.markdown(
         f"""
         <div class="scrutify-status-row">
@@ -47,7 +48,7 @@ def _render_log_lines(entries: list[str], empty_caption: str, limit: int) -> Non
     st.markdown(f'<div class="scrutify-log-box">{lines}</div>', unsafe_allow_html=True)
 
 
-def render_sidebar(gemini_key_present: bool, message_count: int) -> list:
+def render_sidebar(all_keys_present: bool, message_count: int) -> list:
     """Render the sidebar and return whatever files are currently selected in
     the uploader widget (caller is responsible for embedding/ingesting them).
 
@@ -58,7 +59,7 @@ def render_sidebar(gemini_key_present: bool, message_count: int) -> list:
     most common action (upload a document) is immediately visible instead.
     """
     with st.sidebar:
-        _render_status_row(gemini_key_present)
+        _render_status_row(all_keys_present)
 
         st.markdown("#### 📎 Knowledge base")
         uploaded_files = st.file_uploader(
@@ -97,16 +98,14 @@ def render_sidebar(gemini_key_present: bool, message_count: int) -> list:
         )
 
         with st.expander("⚙️ Agent diagnostics & logs", expanded=False):
-            model_name = os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
-            st.markdown(f"**Model** &nbsp;·&nbsp; Gemini {model_name}")
+            worker_model = os.getenv("GEMINI_MODEL", DEFAULT_WORKER_MODEL)
+            supervisor_model = os.getenv("GROQ_MODEL", DEFAULT_SUPERVISOR_MODEL)
+            st.markdown(f"**Supervisor** &nbsp;·&nbsp; Groq {supervisor_model}")
+            st.markdown(f"**Workers** &nbsp;·&nbsp; Gemini {worker_model}")
             st.markdown(f"**Messages exchanged** &nbsp;·&nbsp; {message_count}")
 
-            st.markdown("**Agent trace** (pre/post-action)")
-            _render_log_lines(
-                st.session_state.get(TRACE_LOG_KEY, []),
-                empty_caption="No tool calls yet.",
-                limit=30,
-            )
+            st.markdown("**Agent trace** (routing + tool actions, live)")
+            render_trace_placeholder()
 
             st.markdown("**Activity log**")
             _render_log_lines(
