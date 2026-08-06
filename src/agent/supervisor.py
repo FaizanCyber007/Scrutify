@@ -34,6 +34,26 @@ WHY `ChatGroq` HERE, WHEN THE WORKERS (`workers.py`) STAY ON GEMINI:
   reliable model: `tool_use_failed` is a property of constrained decoding
   via Groq's tool-calling path in general, not just one bad model, and a
   free-tier rate limit is a separate, likely event on its own.
+
+PROMPT DETERMINISM PASS: what worked, and an honest limitation.
+  Live-tested `SUPERVISOR_SYSTEM_PROMPT` against a wider scenario set than
+  the original 4 sample prompts above — fresh questions, "thanks that's
+  all", partial multi-step progress, and specifically whether the
+  Supervisor recognizes an already-complete answer sitting in the
+  conversation. The added sequencing/FINISH guidance measurably helped:
+  it stopped a real premature-FINISH failure mode (routing FINISH before
+  any worker had ever replied) and fixed research-before-compute ordering
+  on a fresh multi-step request. It did NOT fully fix one harder case:
+  correctly recognizing "the most recent AI message already answers this"
+  in a single classification call — tested on both `llama-3.1-8b-instant`
+  and `llama-3.3-70b-versatile`, and *both* occasionally re-delegate
+  instead of finishing. Chasing that further risks overfitting the prompt
+  to my exact test cases rather than a real improvement, so it's left as a
+  known, bounded limitation instead of claiming a perfect fix that isn't
+  real: `graph.py`'s `_MAX_SWARM_STEPS` recursion limit caps how much an
+  occasional extra hop can cost, and each worker's own prompt ("use
+  figures already present in the conversation") means a redundant
+  delegation mostly re-confirms an answer rather than doing wasted work.
 """
 
 import os
@@ -54,7 +74,17 @@ SUPERVISOR_SYSTEM_PROMPT = SystemMessage(
     content=(
         "You are a Manager. Delegate research to the Researcher. Delegate "
         "math, risk scoring, and coding to the Data Analyst. Output FINISH "
-        "when the user's request is completely fulfilled."
+        "when the user's request is completely fulfilled.\n\n"
+        "If a request needs both research and calculation, delegate to the "
+        "Researcher first, then the Data Analyst once the Researcher's "
+        "findings appear in the conversation. Never output FINISH before "
+        "any worker has replied — the user's own message alone is never a "
+        "complete answer to their own question.\n\n"
+        "Before delegating again, check whether the most recent AI message "
+        "already answers the user's question. If it does, output FINISH "
+        "immediately — do not delegate to a worker a second time just "
+        "because the original request mentioned research or math; only "
+        "delegate again if something is still genuinely missing."
     )
 )
 

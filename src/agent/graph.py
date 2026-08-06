@@ -11,6 +11,30 @@ that's what makes "conversation state shared globally" true: the same
 worker's own tool calls and reply are appended back onto it before control
 returns to the Supervisor, so the next worker (or the Supervisor itself)
 sees everything that happened so far, not just its own turn.
+
+WHY THIS GRAPH STAYS SYNCHRONOUS (`.stream()`, not `.astream()`):
+  Considered during a performance audit: could tool execution or the
+  Supervisor/worker LLM calls run concurrently via `async`/`await`? Two
+  reasons this graph deliberately stays sync end-to-end:
+  1. `app.py` renders the response with `st.write_stream(stream_agent(...))`,
+     a plain synchronous generator consumer — making the graph async would
+     mean bridging an event loop into every Streamlit script rerun (each
+     one single-threaded and already fighting for the same UI thread), for
+     a real risk of subtly breaking the token streaming this file already
+     verified works, in exchange for a benefit that doesn't materialize
+     here: this app's turns are inherently sequential (Supervisor decides,
+     *then* a worker acts, *then* Supervisor decides again — nothing to
+     parallelize across that dependency chain), and LangGraph's own
+     `ToolNode` already executes multiple simultaneous tool calls within
+     one turn concurrently via its internal thread pool regardless of
+     whether the tool function itself is `def` or `async def`.
+  2. Every tool this swarm uses is either inherently synchronous at its
+     core (`python_executor`'s `multiprocessing.Process.join()`,
+     `web_search_tool`'s blocking HTTP call) or explicitly bridges an
+     async dependency to a sync call *on purpose*
+     (`src/tools/mcp_bridge.py`'s `anyio.run(...)` — see that file's own
+     "WHY SYNC, NOT ASYNC" note). Converting them to native `async def`
+     would not remove that underlying blocking work, only relocate it.
 """
 
 import uuid
