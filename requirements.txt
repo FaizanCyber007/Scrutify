@@ -10,9 +10,7 @@ langchain-chroma
 pypdf
 langchain-huggingface
 sentence-transformers
-langchain-experimental
 langgraph
-duckduckgo-search
 ddgs
 mcp
 pydantic
