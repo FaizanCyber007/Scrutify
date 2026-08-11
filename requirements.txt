@@ -1,5 +1,6 @@
 streamlit
 langchain
+langchain-community
 langchain-google-genai
 python-dotenv
 black
@@ -10,7 +11,11 @@ langchain-chroma
 pypdf
 langchain-huggingface
 sentence-transformers
-langchain-experimental
 langgraph
-duckduckgo-search
 ddgs
+mcp
+pydantic
+langchain-groq
+groq
+anyio
+httpx

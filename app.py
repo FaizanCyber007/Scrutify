@@ -70,6 +70,13 @@ inject_theme()
 render_header()
 
 gemini_key_present = bool(os.getenv("GEMINI_API_KEY"))
+groq_key_present = bool(os.getenv("GROQ_API_KEY"))
+# The Week 5 swarm needs both: Gemini powers the Researcher/Data Analyst
+# workers, Groq powers the Supervisor's routing decision (see
+# src/agent/graph.py). Missing either one means every turn would fail at
+# some point in the graph, so the chat input stays gated on both rather
+# than just Gemini as in the single-agent Week 4 version.
+required_keys_present = gemini_key_present and groq_key_present
 
 # ---------------------------------------------------------------------------
 # Boot: restore persisted knowledge base into session state
@@ -108,7 +115,7 @@ if st.session_state.get("_clear_requested"):
 
 history = get_display_history()
 uploaded_files = render_sidebar(
-    gemini_key_present=gemini_key_present, message_count=len(history)
+    all_keys_present=required_keys_present, message_count=len(history)
 )
 
 ingested_names = st.session_state.setdefault(INGESTED_FILES_KEY, [])
@@ -147,13 +154,24 @@ if new_files:
     # rather than waiting for the next unrelated rerun.
     st.rerun()
 
-if not gemini_key_present:
+if not required_keys_present:
+    missing = []
+    if not gemini_key_present:
+        missing.append(
+            "**GEMINI_API_KEY** (Researcher/Data Analyst workers) — free key at "
+            "https://aistudio.google.com/app/apikey"
+        )
+    if not groq_key_present:
+        missing.append(
+            "**GROQ_API_KEY** (Supervisor routing) — free key at "
+            "https://console.groq.com/keys"
+        )
     st.warning(
-        "**GEMINI_API_KEY not found.** Scrutify needs a free Google Gemini API key to "
-        "run its agent.\n\n"
-        "1. Copy `.env.example` to `.env`\n"
-        "2. Get a free key at https://aistudio.google.com/app/apikey\n"
-        "3. Set `GEMINI_API_KEY=<your-key>` in `.env` and restart the app.",
+        "**Missing API key(s).** Scrutify's Week 5 swarm needs both a Gemini "
+        "and a Groq key to run.\n\n"
+        + "\n".join(f"- {m}" for m in missing)
+        + "\n\nCopy `.env.example` to `.env`, set the key(s) above, and "
+        "restart the app.",
         icon="⚠️",
     )
 
@@ -167,10 +185,10 @@ for message in history:
 user_input = st.chat_input(
     (
         "Ask Scrutify anything..."
-        if gemini_key_present
-        else "Add a GEMINI_API_KEY to enable chat"
+        if required_keys_present
+        else "Add the missing API key(s) to enable chat"
     ),
-    disabled=not gemini_key_present,
+    disabled=not required_keys_present,
 )
 
 if user_input:

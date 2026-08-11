@@ -1,10 +1,27 @@
 """Web search skill — lets the agent look up live, real-world information."""
 
-from langchain_community.tools import DuckDuckGoSearchRun
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
-_search = DuckDuckGoSearchRun()
+_search = None
+
+
+def _get_search():
+    """Build the DuckDuckGo search client on first use, not at import time.
+
+    `DuckDuckGoSearchRun()` validates its `ddgs` dependency in its
+    constructor and raises if it's missing or broken. Constructing it at
+    module level would mean that failure happens the moment anything
+    imports this module (e.g. `src/agent/graph.py`, transitively `app.py`),
+    crashing the whole app on startup instead of surfacing as a normal tool
+    error the `try/except` below already handles gracefully.
+    """
+    global _search
+    if _search is None:
+        from langchain_community.tools import DuckDuckGoSearchRun
+
+        _search = DuckDuckGoSearchRun()
+    return _search
 
 
 class WebSearchInput(BaseModel):
@@ -36,8 +53,8 @@ def web_search_tool(query: str) -> str:
         message if the search itself failed.
     """
     try:
-        return _search.invoke(query)
-    except Exception as exc:  # a flaky search provider shouldn't kill the
-        # agent loop — hand the error back so the LLM can retry or fall
+        return _get_search().invoke(query)
+    except Exception as exc:  # a flaky/missing search provider shouldn't kill
+        # the agent loop — hand the error back so the LLM can retry or fall
         # back to another approach.
         return f"Web search failed: {exc!r}"

@@ -2,7 +2,7 @@
 
 `langchain_google_genai` doesn't always stream a chat chunk's `.content` as
 a plain string. Chunks that follow a tool call (observed on the first
-chunk of the planner's final answer in a multi-hop run) can arrive as a
+chunk of a worker's final answer in a multi-hop run) can arrive as a
 list of content blocks instead, e.g.
 `[{"type": "text", "text": "...", "extras": {...}}]`, sometimes mixed with
 non-text blocks. The original `stream_agent` did `yield chunk.content`

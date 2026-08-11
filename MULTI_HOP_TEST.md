@@ -1,24 +1,36 @@
 # Multi-Hop Reasoning Test
 
-This walks through a single prompt that should make Scrutify's agent chain
-all three tools together in one answer:
+This walks through a single prompt designed to make the Supervisor hand the
+question between both workers, chaining all three tools across that
+hand-off. That's the expected outcome, not a guaranteed one — the
+Supervisor and each worker decide their own next step at runtime, so no
+component forces every tool to run (see "If a tool doesn't get called"
+below):
 
-1. `read_internal_documents` — pull a number out of an uploaded file
-2. `web_search_tool` — look up a live number from the web
-3. `python_executor` — combine the two numbers with a calculation
+1. `read_internal_documents` (Researcher) — pull a number out of an uploaded
+   file
+2. `web_search_tool` (Researcher) — look up a live number from the web
+3. `python_executor` (Data Analyst) — combine the two numbers with a
+   calculation
 
-Watch the sidebar's **Agent Trace (Pre/Post-Action)** panel while it runs —
-you should see `[PRE-ACTION ...] Starting: <tool>` / `[POST-ACTION ...]
-Finished: <tool>` lines appear for each of the three tools, in the order the
-agent decided to call them. The same lines print to the terminal you ran
-`streamlit run` from.
+Watch the sidebar's **Agent trace (routing + tool actions, live)** panel
+while it runs — on the expected path you'd see a `[ROUTING ...] Supervisor
+delegated to Researcher` line, then `[ACTION ...] Researcher executing
+<tool>` / `... finished <tool>` pairs for the two Researcher tools, then
+another `[ROUTING ...] Supervisor delegated to Data_Analyst` once it hands
+off, then an `[ACTION ...] Data_Analyst executing python_executor` pair,
+then a final `[ROUTING ...] Supervisor decided: FINISH`. The same lines
+print to the terminal you ran `python run.py` from.
 
 ## Prerequisites
 
 1. A real Gemini API key in `.env` (`GEMINI_API_KEY=...`) — get one free at
-   https://aistudio.google.com/app/apikey.
-2. The app running: `python run.py`.
-3. The sidebar badge should read **CONNECTED**, not **NO API KEY**.
+   https://aistudio.google.com/app/apikey. Powers the Researcher/Data
+   Analyst workers.
+2. A real Groq API key in `.env` (`GROQ_API_KEY=...`) — get one free at
+   https://console.groq.com/keys. Powers the Supervisor's routing decision.
+3. The app running: `python run.py`.
+4. The sidebar badge should read **Connected**, not **No API key**.
 
 ## Step 1 — Create a test document
 
@@ -50,40 +62,50 @@ what that revenue would be in EUR. Show the numbers you used at each step.
 
 ## Step 4 — What to expect
 
-- **Agent Trace panel** should show three PRE/POST pairs, e.g.:
+- **Agent trace panel** should show the Supervisor routing to each worker in
+  turn, with that worker's tool calls nested underneath, e.g.:
   ```
-  [PRE-ACTION 14:02:01] Starting: read_internal_documents
-  [POST-ACTION 14:02:02] Finished: read_internal_documents
-  [PRE-ACTION 14:02:03] Starting: web_search_tool
-  [POST-ACTION 14:02:05] Finished: web_search_tool
-  [PRE-ACTION 14:02:06] Starting: python_executor
-  [POST-ACTION 14:02:06] Finished: python_executor
+  [ROUTING 14:02:00] Supervisor delegated to Researcher
+  [ACTION 14:02:01] Researcher executing read_internal_documents
+  [ACTION 14:02:02] Researcher finished read_internal_documents
+  [ACTION 14:02:03] Researcher executing web_search_tool
+  [ACTION 14:02:05] Researcher finished web_search_tool
+  [ROUTING 14:02:06] Supervisor delegated to Data_Analyst
+  [ACTION 14:02:07] Data_Analyst executing python_executor
+  [ACTION 14:02:07] Data_Analyst finished python_executor
+  [ROUTING 14:02:08] Supervisor decided: FINISH
   ```
-  (Exact order can vary — the agent decides the sequence — but all three
-  tool names should appear.)
+  (Exact order/timing can vary — the Supervisor decides the sequence — but
+  all three tool names and both workers should appear.)
 - **Final chat answer** should state the $482,000 figure (pulled from the
   memo), an approximate USD→EUR rate (pulled from the web), and a computed
   EUR amount (from `python_executor`), not just one of the three.
 
 ## If a tool doesn't get called
 
-The agent decides which tools to use — it isn't forced to call all three.
-If one is skipped, try being more explicit, e.g. adding "use Python to do
-the multiplication, don't calculate it yourself." If it still doesn't use a
-tool, check the terminal output for a `[PRE-ACTION ...]` line to confirm
-whether the tool was ever invoked or whether the model answered from
-memory instead.
+The Supervisor and each worker decide their own next step — nothing forces
+all three tools to fire. If one is skipped, try being more explicit, e.g.
+adding "use Python to do the multiplication, don't calculate it yourself."
+If it still doesn't use a tool, check the terminal output for an
+`[ACTION ...]` line to confirm whether the tool was ever invoked, or a
+`[ROUTING ...]` line to confirm which worker the Supervisor actually chose.
 
 ## Troubleshooting
 
-- **`GEMINI_API_KEY not found` warning stays up**: confirm `.env` (not
-  `.env.example`) exists in the project root and restart the app — `.env`
-  is only read on startup.
-- **Chat errors with a model/quota message**: `src/agent/graph.py`'s
-  `DEFAULT_MODEL` is currently `gemini-2.5-flash`; override it by setting
-  `GEMINI_MODEL=<model>` in `.env` if Google retires it or you hit a rate
-  limit and want to try a different free-tier model — run
+- **A "Missing API key(s)" warning stays up**: confirm `.env` (not
+  `.env.example`) exists in the project root with both `GEMINI_API_KEY` and
+  `GROQ_API_KEY` set, then restart the app — `.env` is only read on
+  startup.
+- **Chat errors with a model/quota message**: `src/agent/workers.py`'s
+  `DEFAULT_WORKER_MODEL` is currently `gemini-2.5-flash`; override it by
+  setting `GEMINI_MODEL=<model>` in `.env` if Google retires it or you hit
+  a rate limit and want to try a different free-tier model — run
   `client.models.list()` (see `prompts.md`) to see what's currently live
-  on your key.
+  on your key. Similarly, `src/agent/supervisor.py`'s
+  `DEFAULT_SUPERVISOR_MODEL` can be overridden with `GROQ_MODEL=<model>`.
+- **The turn ends with "having trouble reaching the routing model"**: the
+  Supervisor's Groq call failed even after retries (rate limit, or the
+  documented `tool_use_failed` class of error — see `supervisor.py`'s
+  module docstring). Wait a moment and retry.
 - **Web search returns nothing / errors**: DuckDuckGo's search backend can
   rate-limit rapid repeated queries; wait a few seconds and retry.

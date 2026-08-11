@@ -858,3 +858,375 @@ by directly inspecting real runtime behavior — reading Streamlit's actual
 source, and running the real `stream_agent()` path end-to-end — rather
 than trusting an earlier fix's own comments or documentation about how a
 dependency behaves.
+
+---
+
+## Prompt 10 — Week 5: MCP server, Supervisor/Worker swarm, structured routing, distributed tracing
+
+Four requests across one arc, each building on the last: (1) a standalone
+MCP server + client wrapper, (2) rewriting the single-agent graph into a
+Supervisor/Worker swarm with Pydantic-structured routing, (3) a final
+integration pass — distributed tracing, live sidebar streaming, a repo
+audit, and this entry. Documented together since they're one continuous
+piece of architecture, not independent bug reports like Prompts 1-9.
+
+### MCP server (`src/mcp_server/`)
+
+Built against the *actually installed* `mcp` SDK (version `2.0.0`) rather
+than from training-data memory of the protocol — its API differs
+meaningfully from older FastMCP docs (`MCPServer` replaces `FastMCP`;
+result fields are snake_case — `is_error`, `structured_content`, not
+`isError`/`structuredContent`). Confirmed by reading the installed
+package's source (`mcp/server/mcpserver/server.py`) before writing any
+code, then caught two attribute-name mismatches by actually running
+`src/mcp_server/client.py`'s smoke test against the real server subprocess
+rather than assuming the guessed names were right.
+
+- `server.py`: one Resource (`resource://compliance/policies`, a mock JSON
+  compliance-policy dataset) and one Tool
+  (`calculate_vendor_risk_score(vendor_name, breach_history)`), both
+  strictly Pydantic-schema'd — `Annotated[str, Field(min_length=1, ...)]`
+  parameters and a `VendorRiskScoreResult(BaseModel)` return type, so MCP
+  itself rejects a malformed call before the function body runs. Runs over
+  stdio, guarded by `if __name__ == "__main__":` (see the `run.py`
+  multiprocessing note below — the same guard, for the same reason).
+- `client.py`: `MCPClient`, an async context manager wrapping
+  `stdio_client` + `ClientSession`, spawning `server.py` with
+  `sys.executable` for the lifetime of one `async with` block. Verified
+  end-to-end live: tool call returns the structured risk score, resource
+  read returns the JSON policy set.
+- `src/tools/mcp_bridge.py` (added slightly later, once the Data Analyst
+  worker needed it): adapts the MCP tool into a plain LangChain `@tool` via
+  `anyio.run(...)`, so the rest of the swarm never has to know its risk
+  score came from a subprocess instead of an in-process function call.
+
+### Supervisor/Worker swarm (`src/agent/{supervisor,workers,graph}.py`)
+
+Replaced the Week 4 single-agent Planner/Executor loop with a
+Supervisor-routed swarm: `ChatGroq` + `Route(BaseModel)` structured output
+decides, each turn, whether the Researcher or the Data Analyst
+(`workers.py`, each a restricted `create_agent` ReAct subgraph) should act,
+or whether the request is done.
+
+**Pushed back on reusing Groq before writing any code.** The task asked
+for `ChatGroq`, but this project's *own* history (Prompt 9 above) already
+ran entirely on Groq/Llama-3.3 and migrated fully to Gemini after hitting
+free-tier quota exhaustion *and* `groq.BadRequestError: ... tool_use_failed`
+— Groq rejecting the model's own malformed tool-call syntax — during
+exactly the kind of multi-hop, multi-tool ReAct loop the workers now run.
+Rather than blindly re-add a dependency this codebase already paid to
+remove, live-tested three current Groq models directly against the
+`Route` schema before picking one:
+
+| model | 4 sample routing prompts |
+|---|---|
+| `llama-3.1-8b-instant` | 4/4 correct, no errors — **chosen** |
+| `llama-3.3-70b-versatile` | 4/4 correct (the model previously migrated away from — still works today, no advantage over the smaller model here) |
+| `openai/gpt-oss-20b` | reproduced `tool_use_failed` on 1/4 — the exact historical failure class, on a different model |
+
+Resolution: keep Groq, but *only* for the Supervisor's narrow, single-shot
+classification (a much better fit for Groq's low-latency inference than
+the open-ended tool-calling that broke before) — the workers, which do the
+actual high-volume tool calling, stay on Gemini. `supervisor.py`'s
+`build_supervisor_router()` also wraps the call in `.with_retry(...)`
+(rate limits, connection errors) and `route_next()` degrades gracefully to
+`Route(next_worker="FINISH")` with a user-facing message on anything that
+survives the retries, rather than crashing the turn.
+
+**Found a second, more serious bug while making Groq's retry path safe:**
+`run.py` (the real entry point — see README) had no
+`if __name__ == "__main__":` guard around `sys.exit(stcli.main())`. On
+Windows, `multiprocessing`'s spawn start method re-imports the entry
+script in every child process; an unguarded entry script means that
+re-import re-runs the Streamlit launch code too, trying to boot a second
+server inside the worker process. Reproduced this exact crash
+(`RuntimeError: ... has not finished its bootstrapping phase`, and in one
+run, a full hang) with a minimal script shaped like `run.py`, before it
+could bite the app for real via `src/tools/python_repl.py`'s
+`multiprocessing`-based sandboxing (fixed in a prior pass — see the
+in-code comments). Fixed by guarding `run.py`'s Streamlit-launch section.
+
+**Verified live, not just via tests:** built the full graph and ran
+`stream_agent()` against it with the real Groq/Gemini keys. Confirmed the
+Supervisor correctly routed a math question to the Data Analyst, the
+worker's Gemini call succeeded, and `python_executor` actually executed
+(visible in the trace log) — before hitting Gemini's **daily** free-tier
+ceiling (`generativelanguage.googleapis.com/generate_content_free_tier_requests`,
+20 requests/day, confirmed from the live 429 response body, not assumed).
+That's an external account-level constraint, not a code defect — the
+pipeline was proven correct up to the last model call before the day's
+quota ran out. Stopped burning further live attempts once that was clear;
+the rest of the suite (below) verifies correctness without depending on
+a rate-limited key.
+
+**Consistency fixes that fell out of the swarm needing two providers
+instead of one:** `app.py`/`sidebar.py` previously gated the whole chat UI
+on `GEMINI_API_KEY` alone — now gate on both `GEMINI_API_KEY` and
+`GROQ_API_KEY`, since the Supervisor fails without the latter.
+`.env.example`, `requirements.txt`, and `README.md` updated to match
+(the README was still describing the Week 4 single-agent
+planner/executor architecture and, worse, its "known limitations" section
+contradicted `python_executor`'s already-fixed process-isolated sandbox —
+stale docs actively lying about the code are worse than no docs).
+
+### Structured output routing
+
+`Route(BaseModel)` with `next_worker: Literal["Researcher", "Data_Analyst", "FINISH"]`,
+bound via `ChatGroq(...).with_structured_output(Route)` — the model's
+response only comes back once it validates against the schema, which is
+what makes "the Supervisor must not output unstructured text" actually
+true rather than just instructed-and-hoped-for.
+
+### Deprecation cleanup: `create_react_agent` -> `create_agent`
+
+`workers.py` originally used `langgraph.prebuilt.create_react_agent`,
+which raised a live `LangGraphDeprecatedSinceV10` warning (removal planned
+for LangGraph V2.0) — surfaced by `pytest`'s own warning capture, not by
+proactively checking a changelog. Given this integration pass explicitly
+required zero warnings, migrated to `langchain.agents.create_agent`
+instead of just suppressing the warning. This wasn't a drop-in rename:
+`create_agent` replaces `pre_model_hook`'s `llm_input_messages` escape
+hatch with a `middleware` system (`AgentMiddleware.wrap_model_call`,
+intercepting the outgoing model request rather than returning a persisted
+state update), and — confirmed by directly inspecting a built agent's
+`.nodes`, not guessed — renames the internal LLM-calling node from
+`"agent"` to `"model"`. Missing that second detail would have silently
+broken `graph.py`'s `stream_agent` streaming filter (which selects "a
+worker's answer text" by matching that exact node name) without raising
+any error — the app would have just stopped streaming worker output. Wrote
+`TrimHistoryMiddleware` (reusing `chat_memory.py`'s `trim_conversation`,
+unchanged) as the replacement, verified via a mock graph with a fake chat
+model (no live API key spent) that both the tool-restriction introspection
+(`agent.nodes["tools"].bound.tools_by_name`) and the node-name-based
+streaming filter still resolve correctly under the new API before touching
+`graph.py`'s production streaming code.
+
+### Distributed tracing (`src/utils/callbacks.py`)
+
+Upgraded `ToolTracingCallbackHandler` to name *which* agent is active, not
+just which tool fired. LangGraph doesn't hand you "current agent" directly
+in a callback — found the actual mechanism by inspecting real callback
+events from a mock Supervisor -> worker-subgraph run (a fake chat model
+standing in for Gemini/Groq, so no live call needed):
+`metadata["langgraph_checkpoint_ns"]` encodes the full subgraph path as
+`|`-separated `"<node_name>:<run_id>"` segments — e.g. a tool call the
+Researcher's internal `ToolNode` makes carries
+`"Researcher:<id>|tools:<id>"`. The first segment's node name is always
+the owning worker, regardless of `create_agent`'s internal node names
+underneath it. Also found, from the same inspection, that only the
+*outermost* of several nested internal wrapper chains around a node
+execution yields that node's real return value on `on_chain_end` — the
+inner ones return raw messages/strings — which is what makes
+`isinstance(outputs, dict) and "next_worker" in outputs` a safe, non-fragile
+way to detect specifically the Supervisor's routing decision without
+tracking node identity for that part at all.
+
+Log format: `[ROUTING HH:MM:SS] Supervisor delegated to Data_Analyst` /
+`[ACTION HH:MM:SS] Data_Analyst executing python_executor` (tagged
+`(via MCP)` when the tool is `calculate_vendor_risk_score_tool`, via a
+small `MCP_BRIDGE_TOOL_NAMES` set `mcp_bridge.py` exports for exactly this
+purpose — a future MCP tool only needs to add its name there).
+
+**Made the sidebar trace panel actually live**, not just eventually
+accurate: it previously only reflected new lines after `app.py`'s
+end-of-turn `st.rerun()`, so a long multi-hop turn showed nothing until it
+was already finished — directly contradicting "streams ... in real-time."
+Session-state writes alone don't retroactively update an
+already-rendered widget in Streamlit's execution model; an `st.empty()`
+placeholder's `.markdown(...)` does, even called later in the same script
+run from the background thread LangGraph executes node callbacks on (the
+handler already had to solve that exact "which thread" problem for
+`st.session_state` writes — `render_trace_placeholder()` reuses the same
+`add_script_run_ctx` mechanism).
+
+### System audit
+
+- **Unbounded Supervisor <-> Worker routing loop.** LangGraph's own
+  default recursion limit is `10007`
+  (`langgraph._internal._config.DEFAULT_RECURSION_LIMIT`) — a real safety
+  net against a truly infinite loop, but not a *practical* one for a swarm
+  running on rate-limited free-tier keys: this exact session already hit
+  both a Groq rate limit and Gemini's 20-requests-per-day ceiling under
+  normal use, so a pathological routing loop could burn the entire day's
+  quota on one runaway turn long before hitting `10007` steps. Added an
+  explicit, much lower `recursion_limit` (20) to `stream_agent`'s config,
+  with `GraphRecursionError` caught and turned into a user-facing
+  explanation instead of the raw exception reaching `app.py`'s generic
+  handler.
+- **Does the MCP server subprocess leak if Streamlit is killed mid-call?**
+  Checked rather than assumed: `mcp.os.win32.utilities.create_windows_process`
+  assigns the spawned server process to a Windows Job Object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` — Windows kills every process in the
+  job automatically when the job handle closes, which happens whether or
+  not our own `MCPClient.__aexit__` gets a chance to run cleanly (e.g. the
+  whole app killed via Ctrl+C mid-tool-call). Separately, under normal
+  operation `mcp_bridge.py` already scopes the subprocess's entire
+  lifetime to one synchronous `anyio.run(...)` call inside a single tool
+  invocation — it's never held open across the app's lifetime in the first
+  place. No code change needed; documented the finding instead of adding
+  speculative cleanup code for a risk that was already covered two ways.
+- **Warnings.** `pytest.ini` now sets `filterwarnings = error` (promoting
+  every warning to a test failure) plus one narrow, explicit `ignore` for
+  `_UnionGenericAlias` deprecated-in-3.17 noise from `google.genai.types`
+  — a warning entirely inside a third-party dependency's own code, not
+  something fixable here. Chose a scoped ignore over a blanket
+  `filterwarnings = ignore` specifically so a *future* warning our own
+  code introduces still fails the suite instead of silently passing.
+
+### Verified
+
+`black .`, `flake8`, and the full `pytest` suite (excluding
+`tests/test_document_processor.py`, still blocked by the pre-existing,
+unrelated Windows Application-Control/torch DLL issue from Prompt 9 —
+confirmed via `git diff` that nothing in this pass touches that file or
+its dependencies) — all clean, zero warnings under the new strict policy.
+
+**Lesson:** every non-obvious fact this prompt relied on — the MCP SDK's
+actual field names, `create_agent`'s node renaming, the
+`langgraph_checkpoint_ns` metadata shape, the Windows Job Object cleanup
+guarantee — came from inspecting the installed package's real source or a
+live mock run, not from training-data memory of what an older version of
+these libraries used to look like. Several of them (the node rename
+especially) would have failed *silently* — no exception, no test failure,
+just a feature that quietly stopped working — if guessed wrong instead of
+checked.
+
+---
+
+## Prompt 11 — Ruthless audit: dead code, performance, UX, resiliency, and a real bug found by running the fix
+
+Five-phase audit, each phase committed separately per explicit instruction
+(git history: `refactor:` → `perf:` → `feat:` → `fix:` → `chore:`). Audited
+every claim against actual code/behavior before acting — several requested
+items turned out to already be done (or already correct), and one
+requested change (a sweeping async rewrite) was declined with reasoning
+rather than implemented blind.
+
+### Environment drift, caught only because this phase actually ran the code
+
+Before touching anything: `chromadb`, `langchain-chroma`,
+`langchain-huggingface`, `langchain-experimental`, and `duckduckgo-search`
+were all missing from the active interpreter despite being in
+`requirements.txt` — none of Prompt 10's test runs had actually exercised
+`read_internal_documents`'s real Chroma path (only the tool *reference*,
+never invoked), so this went undetected. Reinstalled the three genuinely
+needed ones (`chromadb`, `langchain-chroma`, `langchain-huggingface`) —
+which, as a side effect, also fixed `tests/test_document_processor.py`'s
+previously-excluded torch/Windows-AppControl failures from Prompt 9; the
+full suite runs with **zero exclusions** for the first time this project.
+`langchain-experimental` and `duckduckgo-search` were confirmed genuinely
+unused (grepped: zero real imports, only a comment explaining why
+`langchain_experimental.PythonREPL` was deliberately *not* used) and
+dropped from `requirements.txt` instead of reinstalled.
+
+### Phase 1 — Dead code
+
+- **`get_memory()` / `MEMORY_KEY`** (`chat_memory.py`): a whole parallel
+  LangChain-message list, written on every turn via `add_user_message`/
+  `add_ai_message`, that nothing ever read — grepped to confirm zero
+  external references. Vestigial from Week 4; the swarm's real
+  conversation history has always been LangGraph's own `MemorySaver`
+  checkpointer. Removed the function, the constant, and the now-unused
+  `AIMessage`/`HumanMessage` imports.
+- `MULTI_HOP_TEST.md` still described the Week 4 single-agent flow and the
+  old `[PRE-ACTION]`/`[POST-ACTION]` trace format (replaced by
+  `[ROUTING]`/`[ACTION]` in Prompt 10). Updated to the Supervisor/Worker
+  hand-off flow and current trace format, plus the now-required
+  `GROQ_API_KEY`.
+- `flake8` itself reported zero unused imports/variables — the codebase
+  was already otherwise clean of that class of debt.
+
+### Phase 2 — Performance: one real gap fixed, one rewrite declined
+
+- **Declined the requested async rewrite** of tool execution, with
+  reasoning recorded in `graph.py`'s module docstring rather than silently
+  skipped: the graph is synchronous *by design* (`st.write_stream` needs a
+  plain sync generator; every tool either has inherently blocking work at
+  its core, like `python_executor`'s `multiprocessing.Process.join()`, or
+  already deliberately bridges async-to-sync on purpose, like
+  `mcp_bridge.py`'s `anyio.run(...)`); LangGraph's `ToolNode` already
+  parallelizes simultaneous tool calls within one turn via its own thread
+  pool regardless of `def`/`async def`. Converting the tools to native
+  async would relocate the blocking work, not remove it, at real risk to
+  the token-streaming behavior already verified working.
+- **Groq rate-limit retry** (tenacity via `.with_retry(...)`) and
+  **genuine token-by-token streaming** (`stream_mode="messages"`, verified
+  in Prompt 10's live test) were both already implemented — confirmed
+  rather than reimplemented.
+- **Prompt determinism**: live-tested `SUPERVISOR_SYSTEM_PROMPT` against a
+  wider scenario set (fresh questions, "thanks that's all", partial
+  multi-step progress, an already-answered question) on both
+  `llama-3.1-8b-instant` and `llama-3.3-70b-versatile`. Added guidance
+  fixed two real failure modes (premature `FINISH` before any worker had
+  replied; wrong research-before-compute ordering on a fresh multi-step
+  request). One harder case — recognizing "the most recent AI message
+  already answers this" — was NOT fully fixed on either model; documented
+  as a known, bounded limitation (`graph.py`'s recursion limit caps the
+  cost) rather than claiming a perfect fix that live-testing didn't
+  actually support.
+
+### Phase 3 — UX: a real bug found by actually running the enhancement
+
+Chat reset and the indexed-documents list were already implemented in
+Week 4/5 (verified, not rebuilt). The genuinely new piece — differentiating
+"Thinking" / "Using Web Search" / "Using Python REPL" visually — added
+tool-specific emoji plus a new `[THINKING]` line hooked on
+`on_chat_model_start` (confirmed via a mock run to fire exactly once per
+real model call, unlike `on_chain_start`'s multiple nested wrapper events,
+which would have produced duplicate lines).
+
+**Running that enhancement immediately surfaced a real bug**: `print(line)`
+raised `UnicodeEncodeError` on this Windows console's codepage (cp1252),
+which can't encode most emoji. Worse than a lost terminal line — because
+`_record` called `print()` *before* writing to `st.session_state`, the
+exception (caught by LangChain's callback manager, so the turn itself
+didn't crash) meant the sidebar trace silently lost every single line with
+an emoji in it too. Fixed by reordering `_record` to update session state
+first, and adding `_safe_print()` (falls back to codepage-safe character
+replacement) so the terminal degrades gracefully instead of failing
+outright. Added a portable regression test (`io.TextIOWrapper` over a
+`cp1252`-encoded buffer) so this doesn't require a Windows machine to
+catch in CI.
+
+### Phase 4 — Resiliency: verified, not reinvented
+
+- **MCP fallback**: simulated a failed MCP server startup (pointed
+  `MCPClient` at a nonexistent script) — confirmed `calculate_vendor_risk_
+  score_tool` already returns `"MCP tool call failed: ..."` as a normal
+  tool result instead of raising, so a Data Analyst worker sees the
+  failure and can tell the user, without crashing the app. No code change
+  needed; added a regression test for it.
+- **MCP subprocess cleanup on abrupt Streamlit termination**: already
+  verified in Prompt 10 (Windows Job Object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) — re-confirmed still true, no
+  regression.
+- **Python REPL zombie reaping**: directly checked
+  `multiprocessing.active_children()` after both the timeout-kill path and
+  normal completion — empty in both cases, confirming `.join()` after
+  `.terminate()` (and after normal completion) already reaps the worker
+  process correctly. Added regression tests for both paths.
+- **LangGraph state/tool-call-history integrity**: covered by Prompt 10's
+  `trim_conversation`/`TrimHistoryMiddleware` work and its existing tests;
+  no new gap found.
+
+### Phase 5 — Documentation & dependencies
+
+`requirements.txt` had four more real gaps beyond the dead entries already
+removed in Phase 1: `langchain-community`, `groq`, and `anyio` are all
+directly imported by this project's own code (not just used internally by
+another dependency) but were absent — working only because something else
+transitively pulled them in, which is exactly the kind of implicit
+dependency that broke this session's environment once already. `httpx` is
+imported directly in `tests/test_supervisor.py`. Added all four. Verified
+with `pip install -r requirements.txt` (all "already satisfied", no
+conflicts) rather than assuming the fix was correct.
+
+**Lesson:** the single most consequential finding this session — a
+Unicode crash that silently broke the very feature meant to make agent
+behavior *more* visible — came from actually invoking the new code once,
+not from reviewing it. Every phase where a requested change was verified
+by running it (the environment drift, the prompt determinism live-tests,
+the emoji encoding bug, the zombie-process check, the MCP-failure
+simulation) surfaced something real; every phase where the request was
+already satisfied was confirmed by grepping/testing, not assumed from the
+task description's framing.
